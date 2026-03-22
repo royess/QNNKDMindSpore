@@ -3,6 +3,8 @@ Quantum Neural Network Knowledge Distillation (QNNKD) using MindQuantum.
 Adapted from TensorCircuit implementation.
 """
 
+import argparse
+import os
 import time
 import numpy as np
 import mindspore as ms
@@ -14,7 +16,33 @@ from mindquantum.core.operators import Hamiltonian, QubitOperator
 from mindquantum.framework import MQLayer
 from mindquantum.simulator import Simulator
 
-ms.set_context(mode=ms.PYNATIVE_MODE, device_target="CPU")
+
+def _configure_runtime():
+    """
+    Prefer GPU when both MindSpore and the MindQuantum GPU simulator are available.
+    Falls back to CPU otherwise.
+    """
+    requested = os.getenv("QNNKD_DEVICE", "AUTO").strip().upper()
+    if requested not in {"AUTO", "CPU", "GPU"}:
+        raise ValueError("QNNKD_DEVICE must be one of AUTO, CPU, or GPU")
+
+    if requested == "CPU":
+        ms.set_context(mode=ms.PYNATIVE_MODE, device_target="CPU")
+        return "CPU", "mqvector"
+
+    try:
+        ms.set_context(mode=ms.PYNATIVE_MODE, device_target="GPU")
+        # Verify the GPU simulator exists in the current MindQuantum install.
+        Simulator("mqvector_gpu", 1)
+        return "GPU", "mqvector_gpu"
+    except Exception:
+        if requested == "GPU":
+            raise
+        ms.set_context(mode=ms.PYNATIVE_MODE, device_target="CPU")
+        return "CPU", "mqvector"
+
+
+DEVICE_TARGET, SIMULATOR_BACKEND = _configure_runtime()
 
 
 # ── Encoders ──────────────────────────────────────────────────────────────────
@@ -81,7 +109,6 @@ class QNNClassifier(nn.Cell):
     def __init__(self, nqubits: int, nlayers: int, n_cats: int = 2, encoder: Circuit = None):
         super().__init__()
         assert n_cats <= nqubits
-
         if encoder is None:
             encoder = phase_encoder(nqubits)
 
@@ -89,7 +116,7 @@ class QNNClassifier(nn.Cell):
         circ = encoder + ansatz
 
         hams = [Hamiltonian(QubitOperator(f"Z{i}")) for i in range(nqubits - n_cats, nqubits)]
-        sim = Simulator("mqvector", nqubits)
+        sim = Simulator(SIMULATOR_BACKEND, nqubits)
         grad_ops = sim.get_expectation_with_grad(hams, circ)
         self.qlayer = MQLayer(grad_ops)
 
@@ -222,6 +249,8 @@ class QNNTrainer:
             list of per-iteration loss values
         """
         n = len(train_y)
+        if batch_size > n:
+            raise ValueError(f"batch_size={batch_size} exceeds dataset size {n}")
         losses = []
         t0 = time.time()
 
@@ -266,36 +295,137 @@ def load_model(model: QNNClassifier, path: str) -> QNNClassifier:
     return model
 
 
+# ── Self-contained benchmark ──────────────────────────────────────────────────
+
+def generate_periodic_demo_data(
+    nqubits: int = 4,
+    train_size: int = 100,
+    test_size: int = 20,
+    seed: int = 73,
+):
+    """
+    Generate a deterministic periodic binary classification task that fits the
+    RX-based encoder setting and keeps the repo self-contained.
+    """
+    rng = np.random.default_rng(seed)
+
+    def make_split(size: int):
+        x = rng.uniform(-np.pi, np.pi, size=(size, nqubits)).astype(np.float32)
+        score = np.zeros(size, dtype=np.float32)
+        score += np.cos(x[:, 0])
+        if nqubits > 1:
+            score += 0.8 * np.sin(x[:, 1])
+        if nqubits > 2:
+            score -= 0.6 * np.cos(x[:, 2])
+        if nqubits > 3:
+            score += 0.5 * np.sin(x[:, 0] - x[:, 3])
+        if nqubits > 4:
+            score += 0.3 * np.cos(np.sum(x[:, 4:], axis=1))
+        y = (score > 0.0).astype(np.int32)
+        return x, y
+
+    train_x, train_y = make_split(train_size)
+    test_x, test_y = make_split(test_size)
+    return train_x, train_y, test_x, test_y
+
+
+def run_self_contained_benchmark(
+    nqubits: int = 4,
+    teacher_layers: int = 4,
+    student_layers: int = 2,
+    n_iters: int = 300,
+    batch_size: int = 64,
+    lr: float = 0.05,
+    temperature: float = 1.5,
+    alpha: float = 0.4,
+    train_size: int = 100,
+    test_size: int = 20,
+    seed: int = 73,
+):
+    """
+    Run a fully self-contained QNNKD benchmark on a native synthetic task.
+    """
+    np.random.seed(seed)
+    train_x, train_y, test_x, test_y = generate_periodic_demo_data(
+        nqubits=nqubits,
+        train_size=train_size,
+        test_size=test_size,
+        seed=seed,
+    )
+
+    teacher = QNNClassifier(nqubits, teacher_layers, 2, phase_encoder(nqubits))
+    teacher_trainer = QNNTrainer(teacher, lr=lr)
+    teacher_trainer.train(train_x, train_y, n_iters=n_iters, batch_size=batch_size, log_every=max(1, n_iters // 4))
+    teacher_acc = teacher_trainer.evaluate(test_x, test_y, batch_size=batch_size)
+
+    np.random.seed(seed)
+    student = QNNClassifier(nqubits, student_layers, 2, phase_encoder(nqubits))
+    student_trainer = QNNTrainer(student, lr=lr)
+    student_trainer.train(train_x, train_y, n_iters=n_iters, batch_size=batch_size, log_every=max(1, n_iters // 4))
+    plain_acc = student_trainer.evaluate(test_x, test_y, batch_size=batch_size)
+
+    np.random.seed(seed)
+    student_kd = QNNClassifier(nqubits, student_layers, 2, phase_encoder(nqubits))
+    kd_trainer = QNNTrainer(student_kd, teacher=teacher, lr=lr, temperature=temperature, alpha=alpha)
+    kd_trainer.train(train_x, train_y, teacher_x=train_x, n_iters=n_iters, batch_size=batch_size, log_every=max(1, n_iters // 4))
+    kd_acc = kd_trainer.evaluate(test_x, test_y, batch_size=batch_size)
+
+    return {
+        "device_target": DEVICE_TARGET,
+        "simulator_backend": SIMULATOR_BACKEND,
+        "train_size": train_size,
+        "test_size": test_size,
+        "nqubits": nqubits,
+        "teacher_layers": teacher_layers,
+        "student_layers": student_layers,
+        "n_iters": n_iters,
+        "batch_size": batch_size,
+        "lr": lr,
+        "temperature": temperature,
+        "alpha": alpha,
+        "seed": seed,
+        "teacher_acc": teacher_acc,
+        "plain_acc": plain_acc,
+        "kd_acc": kd_acc,
+    }
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description="Self-contained QNNKD benchmark.")
+    parser.add_argument("--nqubits", type=int, default=4)
+    parser.add_argument("--teacher-layers", type=int, default=4)
+    parser.add_argument("--student-layers", type=int, default=2)
+    parser.add_argument("--iters", type=int, default=300)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=0.05)
+    parser.add_argument("--temperature", type=float, default=1.5)
+    parser.add_argument("--alpha", type=float, default=0.4)
+    parser.add_argument("--train-size", type=int, default=100)
+    parser.add_argument("--test-size", type=int, default=20)
+    parser.add_argument("--seed", type=int, default=73)
+    return parser.parse_args()
+
+
 # ── Demo ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    np.random.seed(42)
-    nqubits, nlayers, n_cats = 6, 2, 2
-    N = 200
-
-    # Synthetic dataset
-    train_x = (np.random.randn(N, nqubits) * np.pi).astype(np.float32)
-    train_y = np.random.randint(0, n_cats, N).astype(np.int32)
-    test_x  = (np.random.randn(40, nqubits) * np.pi).astype(np.float32)
-    test_y  = np.random.randint(0, n_cats, 40).astype(np.int32)
-
-    # ── Standalone training ──
-    print("=== Standalone training ===")
-    student = QNNClassifier(nqubits, nlayers, n_cats, phase_encoder(nqubits))
-    trainer = QNNTrainer(student, lr=0.05)
-    trainer.train(train_x, train_y, n_iters=100, batch_size=32, log_every=25)
-    print(f"Test accuracy: {trainer.evaluate(test_x, test_y):.4f}")
-
-    # ── Knowledge distillation ──
-    print("\n=== Knowledge distillation ===")
-    teacher = QNNClassifier(nqubits + 2, nlayers + 1, n_cats, phase_encoder(nqubits + 2))
-    # Pre-train teacher briefly
-    teacher_train_x = (np.random.randn(N, nqubits + 2) * np.pi).astype(np.float32)
-    teacher_test_x  = (np.random.randn(40, nqubits + 2) * np.pi).astype(np.float32)
-    t_trainer = QNNTrainer(teacher, lr=0.05)
-    t_trainer.train(teacher_train_x, train_y, n_iters=50, batch_size=32, log_every=25)
-
-    student_kd = QNNClassifier(nqubits, nlayers, n_cats, phase_encoder(nqubits))
-    kd_trainer = QNNTrainer(student_kd, teacher=teacher, lr=0.05, temperature=2.0, alpha=0.5)
-    kd_trainer.train(train_x, train_y, teacher_x=teacher_train_x, n_iters=100, batch_size=32, log_every=25)
-    print(f"KD student test accuracy: {kd_trainer.evaluate(test_x, test_y):.4f}")
+    args = _parse_args()
+    result = run_self_contained_benchmark(
+        nqubits=args.nqubits,
+        teacher_layers=args.teacher_layers,
+        student_layers=args.student_layers,
+        n_iters=args.iters,
+        batch_size=args.batch_size,
+        lr=args.lr,
+        temperature=args.temperature,
+        alpha=args.alpha,
+        train_size=args.train_size,
+        test_size=args.test_size,
+        seed=args.seed,
+    )
+    print("\n=== Self-contained benchmark summary ===")
+    print(f"device_target={result['device_target']}")
+    print(f"simulator_backend={result['simulator_backend']}")
+    print(f"teacher_test_acc={result['teacher_acc']:.4f}")
+    print(f"plain_student_test_acc={result['plain_acc']:.4f}")
+    print(f"kd_student_test_acc={result['kd_acc']:.4f}")
